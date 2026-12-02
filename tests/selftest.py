@@ -101,6 +101,42 @@ def main():
     check(fs["metrics"]["click_events"] == 0, "FS1 bypass crossfade: no clicks")
     check(rt["cpu"]["m7_estimate_pct"] < 20, f"CPU estimate sane with FTZ ({rt['cpu']['m7_estimate_pct']}%)")
 
+    print("movement and tail measurements (rig/motion.py, synthetic audio)")
+    from rig import motion as MO
+    sr2 = 48000
+    t = np.arange(int(MO.SINE_S * sr2)) / sr2
+    pot = np.full_like(t, 0.5)                            # the knob script's pot position over time
+    for (a, b), (v0, v1), label in MO.MOVES:
+        m = (t >= a) & (t < b)
+        if label.startswith("slow"):
+            pot[m] = v0 + (v1 - v0) * (t[m] - a) / (b - a)
+        else:
+            pot[m] = v1
+    for (a, b), (v0, v1), label in MO.MOVES:              # holds after each move
+        nxt = [mv[0][0] for mv in MO.MOVES if mv[0][0] >= b]
+        pot[(t >= b) & (t < (nxt[0] if nxt else MO.SINE_S))] = v1
+    from scipy.signal import lfilter
+    c = 1 - np.exp(-1 / (0.1 * sr2))                      # 100 ms knob glide, like a real sketch
+    delay = lfilter([c], [1, c - 1], 100 + 1000 * pot, zi=[(100 + 500) * (1 - c)])[0]   # samples
+    smooth = 0.25 * np.sin(2 * np.pi * MO.SINE_HZ * (t - delay / sr2))
+    held = np.repeat(delay[::16], 16)[:len(t)]            # delay updated every 16 samples: stepped
+    stepped = 0.25 * np.sin(2 * np.pi * MO.SINE_HZ * (t - np.round(held) / sr2))
+    stills = {v: 0.25 * np.sin(2 * np.pi * MO.SINE_HZ * (t - (100 + 1000 * v) / sr2)) for v in MO.STILL_VALUES}
+    js, jt = MO.knob_junk(smooth, sr2, stills), MO.knob_junk(stepped, sr2, stills)
+    check(js["worst_moving_dbfs"] < -60, f"smooth delay glide is clean ({js['worst_moving_dbfs']} dBFS above 3 kHz)")
+    check(jt["worst_moving_dbfs"] > -60 and jt["worst_rise_db"] > 15,
+          f"stepped delay change is caught ({jt['worst_moving_dbfs']} dBFS, +{jt['worst_rise_db']} dB)")
+    rng = np.random.default_rng(3)
+    ir = np.zeros(8 * sr2)
+    n = np.arange(8 * sr2 - sr2 // 10)
+    ir[sr2 // 10:] = rng.standard_normal(len(n)) * 10 ** (-3 * n / (sr2 * 2.0))   # T60 = 2.0 s everywhere
+    dec = MO.decay_times(ir, sr2)
+    check(all(v and abs(v - 2.0) < 0.2 for v in dec.values()), f"decay per band of a 2.0 s tail: {dec}")
+    flat = MO.wobble(0.25 * np.sin(2 * np.pi * 220 * t), sr2)
+    dips = MO.wobble(0.25 * np.sin(2 * np.pi * 220 * t) * (1 - 0.8 * (np.sin(2 * np.pi * 0.5 * t) > 0.9)), sr2)
+    check(flat["deep_dip_db"] > -0.5 and dips["deep_dip_db"] < -4,
+          f"wobble: steady {flat['deep_dip_db']} dB, dipping {dips['deep_dip_db']} dB")
+
     print("MIDI injection (DaisyDuino Pod/Midi example)")
     mid = ROOT / "third_party/DaisyDuino/examples/Pod/Midi"
     if mid.exists():

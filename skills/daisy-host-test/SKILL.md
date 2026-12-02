@@ -52,6 +52,13 @@ from inferred ones. Treat these as real bugs:
 - **Garbage on silent input**: usually an SDRAM buffer that was never cleared. The rig fills SDRAM with random bytes at boot, like the real chip.
 - **Static RAM over 512 KB**, or flash over 128 KB with `--hw`.
 
+The **Movement and tail** section has three checks:
+- **Knob junk per pot:** junk made while a knob moves, measured on a 220 Hz sine.
+- **Decay time per octave band.**
+- **Level wobble.**
+
+Decay and wobble only mean something against a baseline, so always test with `--baseline`. A decay WARN usually means the interpolation in a feedback loop is losing the top end on every pass. A wobble WARN means the modulation now cancels the signal more, which can follow a change of sample rate, interpolation or depth. Ears catch both sooner than spectra do.
+
 Heuristic flags (clicks, tails, idle noise) need confirming. Open the render
 in `renders/<ctl>/<signal>.wav` at the flagged time. Measure with
 `./daisyrig analyze`, or with numpy around that sample index: |second

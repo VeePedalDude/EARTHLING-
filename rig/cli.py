@@ -91,7 +91,7 @@ def cmd_test(a):
     out = Path(a.out or (B.ROOT / "build" / "reports" / Path(a.sketch).stem))
     res = T.run_suite(a.sketch, out, board=a.board, ctls=a.ctl_preset, full_signals=a.full,
                       asan=not a.no_asan, baseline=a.baseline, extra_flags=a.define or (),
-                      ctl_files=a.ctl or (), hw=a.hw)
+                      ctl_files=a.ctl or (), hw=a.hw, motion=not a.no_motion)
     if a.save_baseline:
         Path(a.save_baseline).write_text((out / "results.json").read_text())
     print((out / "REPORT.md").read_text())
@@ -232,6 +232,7 @@ def main(argv=None):
     s.add_argument("-D", "--define", action="append")
     s.add_argument("--strict", action="store_true", help="exit 1 on any FAIL")
     s.add_argument("--hw", action="store_true", help="also compile for the real Daisy (needs setup --hw)")
+    s.add_argument("--no-motion", action="store_true", help="skip the knob-junk / decay / wobble checks")
     s.set_defaults(fn=cmd_test)
 
     s = sub.add_parser("compare", help="diff two results.json files")

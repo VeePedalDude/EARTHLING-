@@ -12,6 +12,7 @@ from . import analyze as A
 from . import build as B
 from . import controls as C
 from . import hw as H
+from . import motion as MO
 from . import signals as S
 from .boards import BOARDS
 
@@ -70,7 +71,7 @@ def default_ctls(board):
 
 
 def run_suite(sketch, out, board="seed", ctls=None, full_signals=False, asan=True,
-              baseline=None, extra_flags=(), jobs=None, ctl_files=(), hw=False):
+              baseline=None, extra_flags=(), jobs=None, ctl_files=(), hw=False, motion=True):
     out = Path(out)
     (out / "renders").mkdir(parents=True, exist_ok=True)
     res = {"sketch": str(Path(sketch).resolve()), "board": board, "findings": []}
@@ -154,6 +155,12 @@ def run_suite(sketch, out, board="seed", ctls=None, full_signals=False, asan=Tru
         runs = list(ex.map(do, jobs_list))
     res["runs"] = runs
 
+    # 2b. movement and tail checks (knob junk, decay per band, level wobble)
+    base_res = json.loads(Path(baseline).read_text()) if baseline else None
+    if motion:
+        res["motion"] = run_motion(b["bin"], out, board, cfg["samplerate"], base_extra, jobs)
+        MO.findings(res["motion"], find, (base_res or {}).get("motion"))
+
     # 3. timing (sequential, quiet machine)
     timing = []
     for s in ("chord_strum", "pink_noise"):
@@ -205,10 +212,50 @@ def run_suite(sketch, out, board="seed", ctls=None, full_signals=False, asan=Tru
     # 6. per-run findings
     _run_findings(runs, sigs, find)
     if baseline:
-        res["baseline_diff"] = compare(json.loads(Path(baseline).read_text()), res)
+        res["baseline_diff"] = compare(base_res, res)
     (out / "results.json").write_text(json.dumps(res, indent=2, default=float))
     (out / "REPORT.md").write_text(report_md(res))
     return res
+
+
+def run_motion(binary, out, board, sr, base_extra, jobs=None):
+    """Renders for rig/motion.py: one steady-sine run per pot, plus a noon sine and a noon impulse."""
+    md = out / "motion"
+    md.mkdir(exist_ok=True)
+    sine, imp = MO.make_inputs(md, sr)
+    jobs_list = []
+    pots = MO.pot_names(board)
+    for pot in pots:
+        jobs_list.append((f"knob_{pot}", sine, MO.knob_script(board, pot), MO.SINE_S))
+        for v in MO.STILL_VALUES:
+            jobs_list.append((f"still_{pot}_{v}", sine, MO.still_script(board, pot, v), MO.SINE_S))
+    noon = f"board {board}\nset ALLPOTS 0.5\n"
+    jobs_list += [("wobble", sine, noon, MO.SINE_S), ("decay", imp, noon, MO.IMPULSE_S)]
+
+    def do(job):
+        tag, wav_in, script, dur = job
+        ev, _ = C.compile_script(script, board, dur)
+        evf = md / f"{tag}.txt"
+        C.write_events(ev, evf)
+        r = run_one(binary, wav_in, md / f"{tag}.wav", evf, base_extra)
+        if r["rc"] != 0 or not (md / f"{tag}.wav").exists():
+            return tag, None
+        o, _ = S.read_wav(md / f"{tag}.wav")
+        return tag, (o[:, 0] if np.all(np.isfinite(o)) else None)   # NaN/Inf is already a FAIL elsewhere
+
+    with ThreadPoolExecutor(max_workers=jobs or os.cpu_count() or 4) as ex:
+        audio = dict(ex.map(do, jobs_list))
+    m = {"knob_junk": {}, "decay": None, "wobble": {}}
+    for pot in pots:
+        stills = {v: audio.get(f"still_{pot}_{v}") for v in MO.STILL_VALUES}
+        if audio.get(f"knob_{pot}") is not None and all(a is not None for a in stills.values()):
+            m["knob_junk"][pot] = MO.knob_junk(audio[f"knob_{pot}"], sr, stills)
+    for tag, a in audio.items():                      # noon, and every held-still setting
+        if a is not None and (tag == "wobble" or tag.startswith("still_")):
+            m["wobble"]["noon" if tag == "wobble" else tag[6:]] = MO.wobble(a, sr)
+    if audio.get("decay") is not None:
+        m["decay"] = MO.decay_times(audio["decay"], sr)
+    return m
 
 
 def _run_findings(runs, sigs, find):
@@ -326,6 +373,28 @@ def report_md(res):
           f"~{cpu.get('m7_estimate_pct')}% using factor {cpu.get('m7_factor')} (uncalibrated)",
           "- Click detection, tail and idle-noise flags are heuristics: listen at the flagged times.",
           "- Memory sizes come from x86-64 objects; real ARM sizes differ slightly.", ""]
+    mo = res.get("motion")
+    if mo:
+        L += ["## Movement and tail", "",
+              "Knob junk: level above 3 kHz with a steady 220 Hz sine in while each pot moves (worst of slow ramps "
+              "and jumps), against renders with the pot held still at the same positions. Clean: under -60 dBFS "
+              "or little rise.", "",
+              "| pot | worst moving dBFS | held still dBFS | rise dB | worst move |", "|---|---|---|---|---|"]
+        for pot, kj in mo.get("knob_junk", {}).items():
+            w = max(kj["moves"], key=lambda r: r["moving_dbfs"])
+            L.append(f"| {pot} | {kj['worst_moving_dbfs']} | {w['still_dbfs']} | {kj['worst_rise_db']} | {kj['worst_move']} |")
+        dec = mo.get("decay")
+        if dec:
+            L += ["", "Decay time per octave band at noon (T60 from T20, s): "
+                  + " · ".join(f"{fc} Hz {v}" for fc, v in dec.items())]
+        else:
+            L += ["", "Decay per band: no tail after 0.5 s (not a time-based effect)."]
+        wb = {k: v for k, v in (mo.get("wobble") or {}).items() if v}
+        if wb:
+            k = min(wb, key=lambda q: wb[q]["deep_dip_db"])
+            L += [f"Level wobble on a steady note: noon {wb.get('noon', {}).get('wobble_pp_db', '-')} dB peak-to-peak; "
+                  f"deepest dips at {k} ({wb[k]['deep_dip_db']} dB, 1st percentile). Compare against a baseline."]
+        L.append("")
     L += ["## Renders", "",
           "| ctl | signal | peak dBFS | gain dB | clicks | clipped | tail→-60 s | end dBFS | THD % | alias dB | host p99 % |",
           "|---|---|---|---|---|---|---|---|---|---|---|"]
