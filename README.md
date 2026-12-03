@@ -69,7 +69,8 @@ on hardware, and audio timing stays sample-exact.
 ```
 daisyrig setup [--hw]                  # --hw also installs arduino-cli + STM32 core for hwcheck
 daisyrig test SKETCH [--board B] [--ctl file.ctl] [--full] [--hw]
-                     [--baseline old/results.json] [--save-baseline f] [--strict] [--no-motion]
+                     [--baseline old/results.json] [--save-baseline f] [--strict] [--no-motion] [--no-eq]
+daisyrig eq SKETCH [--board B] [--ctl preset|file ...] [--vs OLD_SKETCH]   # EQ response chart (SVG), before vs after
 daisyrig build SKETCH [-o bin] [--asan]
 daisyrig run BIN in.wav out.wav [--ctl preset|file] [--board B] [--block N] [--adc-noise LSB] [--ftz]
 daisyrig analyze out.wav [--ref in.wav]
@@ -102,6 +103,10 @@ on mono mode: only `in[0]` gets signal, only `out[0]` is measured, and leaving
     - **Knob junk:** a steady 220 Hz sine goes in while each pot moves (slow ramps and jumps). The level above 3 kHz while it moves is compared with renders where the pot is held still at the same positions. Stepped delay changes, stair-stepped reads and zipper noise show up here, even in a long tail, while a setting that is simply brighter doesn't. WARN when the moving level is over -60 dBFS and more than 15 dB above held still.
     - **Decay per band:** T60 per octave band (250 Hz-8 kHz) from a 20 s impulse at noon. With `--baseline`, any band that changes by more than 15% is a WARN. This catches interpolation that dulls a feedback loop's top end, for example.
     - **Wobble:** level dips on a steady note, at noon and at each held-still setting. With `--baseline`, a deep dip (1st percentile) more than 2 dB deeper is a WARN, which means the modulation is cancelling the signal more than before.
+4c. **EQ response** (skip with `--no-eq`): 8 s of white noise at `noon`, `min` and `max`. The gain against the input is measured in 1/3-octave bands from 31.5 Hz to 16 kHz, averaged over the run, so a moving chorus or phaser shows its average shape. `REPORT.md` gets a table, and `eq.svg` next to it draws every band (with `--baseline`, the old curves are dashed).
+    - **Holes:** a valley more than 4 dB under the effect's own median level, with louder bands on both sides, so a treble roll-off or bass cut doesn't count. This is how a dry signal mixed against a phase-turned copy of itself shows up: the Void Choir lost 8 dB at 80-125 Hz at Mix noon. INFO on its own (phasers notch on purpose), WARN when it's new since the baseline.
+    - **Changes:** with `--baseline`, any band that moved more than 3 dB at the same setting is a WARN. Listen there and decide whether it was meant.
+    - **On request:** `daisyrig eq SKETCH --vs OLD_SKETCH` draws both versions on one chart without the full test. Pass your own settings with `--ctl` (for example a `.ctl` that sets Mix to noon).
 5. **Determinism**: the same render twice must be bit-identical.
 6. **AddressSanitizer + UBSan** build, run on the quick set.
 7. **CPU**: host time per block, measured on a quiet sequential run.

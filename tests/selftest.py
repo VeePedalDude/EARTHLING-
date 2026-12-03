@@ -137,6 +137,26 @@ def main():
     check(flat["deep_dip_db"] > -0.5 and dips["deep_dip_db"] < -4,
           f"wobble: steady {flat['deep_dip_db']} dB, dipping {dips['deep_dip_db']} dB")
 
+    print("EQ response (rig/eqresp.py, synthetic audio)")
+    from rig import eqresp as EQ
+    from scipy.signal import butter, lfilter as lf, sosfilt
+    x = np.random.default_rng(1).standard_normal(int(EQ.NOISE_S * sr2)) * EQ.NOISE_RMS
+    flat = EQ.response(x, x, sr2)
+    check(all(abs(v) < 0.05 for v in flat.values()), "identity reads 0 dB in every band")
+    w0 = 2 * np.pi * 120 / sr2                             # 2nd-order allpass at 120 Hz, Q 0.707
+    al = np.sin(w0) / (2 * 0.70710678)
+    ap = lf([1 - al, -2 * np.cos(w0), 1 + al], [1 + al, -2 * np.cos(w0), 1 - al], x)
+    mixed = 0.5 * x + 0.5 * ap                             # the Void Choir bug: dry against a phase-turned copy
+    h = EQ.holes(EQ.response(x, mixed, sr2))
+    check(h and 80 <= min(float(k) for k, _, _ in h) <= 160, f"dry + allpassed copy: hole found at {[k for k, _, _ in h]}")
+    dark = sosfilt(butter(2, 2000, "lp", fs=sr2, output="sos"), x)
+    check(not EQ.holes(EQ.response(x, dark, sr2)), "treble roll-off is not a hole")
+    found = []
+    EQ.findings({"noon": EQ.response(x, mixed, sr2)}, lambda sev, m: found.append((sev, m)),
+                {"noon": EQ.response(x, x, sr2)})
+    check(any(sv == "WARN" and "new since" in m for sv, m in found) and any("EQ changed" in m for _, m in found),
+          "new hole and changed bands flagged against a baseline")
+
     print("MIDI injection (DaisyDuino Pod/Midi example)")
     mid = ROOT / "third_party/DaisyDuino/examples/Pod/Midi"
     if mid.exists():

@@ -8,6 +8,7 @@ from pathlib import Path
 from . import analyze as A
 from . import build as B
 from . import controls as C
+from . import eqresp as EQ
 from . import hw as H
 from . import signals as S
 from . import suite as T
@@ -91,13 +92,38 @@ def cmd_test(a):
     out = Path(a.out or (B.ROOT / "build" / "reports" / Path(a.sketch).stem))
     res = T.run_suite(a.sketch, out, board=a.board, ctls=a.ctl_preset, full_signals=a.full,
                       asan=not a.no_asan, baseline=a.baseline, extra_flags=a.define or (),
-                      ctl_files=a.ctl or (), hw=a.hw, motion=not a.no_motion)
+                      ctl_files=a.ctl or (), hw=a.hw, motion=not a.no_motion, eq=not a.no_eq)
     if a.save_baseline:
         Path(a.save_baseline).write_text((out / "results.json").read_text())
     print((out / "REPORT.md").read_text())
     print(f"\nfull results: {out / 'results.json'}\nrenders:      {out / 'renders'}")
     fails = sum(f["severity"] == "FAIL" for f in res["findings"])
     sys.exit(1 if fails and a.strict else 0)
+
+
+def cmd_eq(a):
+    """EQ response on request: noise through each setting, table + SVG chart, optional before/after."""
+    out = Path(a.out or (B.ROOT / "build" / "eq" / Path(a.sketch).stem))
+    out.mkdir(parents=True, exist_ok=True)
+    settings = a.ctl or list(EQ.SETTINGS)
+    curves, tables = {}, {}
+    for label, sk in ([("before", a.vs)] if a.vs else []) + [("", a.sketch)]:
+        b = B.build(sk, profile="release", extra_flags=a.define or (), workdir=out / ("build_" + (label or "now")))
+        cfg = T.sketch_config(b["bin"])
+        extra = ("--mono",) if BOARDS[a.board].get("mono") else ()
+        r = T.run_eq(b["bin"], out / (label or "now"), a.board, cfg["samplerate"], extra, settings)
+        tables[label] = r
+        for k, v in r.items():
+            if v:
+                curves[f"{k} ({label})" if label else k] = v
+    now, before = tables[""], tables.get("before")
+    for line in EQ.table_md(now, before):
+        print(line)
+    found = []
+    EQ.findings(now, lambda sev, msg: found.append(f"{sev} {msg}"), before)
+    print("\n".join(found) if found else "no holes" + (", no band moved more than 3 dB" if before else ""))
+    (out / "eq.json").write_text(json.dumps({"now": now, "before": before}, indent=2))
+    print(f"\nchart: {EQ.svg(curves, out / 'eq.svg')}\ndata:  {out / 'eq.json'}")
 
 
 def cmd_hwcheck(a):
@@ -233,7 +259,17 @@ def main(argv=None):
     s.add_argument("--strict", action="store_true", help="exit 1 on any FAIL")
     s.add_argument("--hw", action="store_true", help="also compile for the real Daisy (needs setup --hw)")
     s.add_argument("--no-motion", action="store_true", help="skip the knob-junk / decay / wobble checks")
+    s.add_argument("--no-eq", action="store_true", help="skip the EQ response check")
     s.set_defaults(fn=cmd_test)
+
+    s = sub.add_parser("eq", help="EQ response chart (noise in, 1/3-octave gain), optionally before vs after")
+    s.add_argument("sketch")
+    s.add_argument("--board", default="seed", choices=list(BOARDS))
+    s.add_argument("--ctl", action="append", help="setting to measure: preset or .ctl file (repeatable; default noon, min, max)")
+    s.add_argument("--vs", help="older version of the sketch to draw against")
+    s.add_argument("--out")
+    s.add_argument("-D", "--define", action="append")
+    s.set_defaults(fn=cmd_eq)
 
     s = sub.add_parser("compare", help="diff two results.json files")
     s.add_argument("before")
