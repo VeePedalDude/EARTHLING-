@@ -11,6 +11,7 @@ import numpy as np
 from . import analyze as A
 from . import build as B
 from . import controls as C
+from . import eqresp as EQ
 from . import hw as H
 from . import motion as MO
 from . import signals as S
@@ -71,7 +72,7 @@ def default_ctls(board):
 
 
 def run_suite(sketch, out, board="seed", ctls=None, full_signals=False, asan=True,
-              baseline=None, extra_flags=(), jobs=None, ctl_files=(), hw=False, motion=True):
+              baseline=None, extra_flags=(), jobs=None, ctl_files=(), hw=False, motion=True, eq=True):
     out = Path(out)
     (out / "renders").mkdir(parents=True, exist_ok=True)
     res = {"sketch": str(Path(sketch).resolve()), "board": board, "findings": []}
@@ -160,6 +161,14 @@ def run_suite(sketch, out, board="seed", ctls=None, full_signals=False, asan=Tru
     if motion:
         res["motion"] = run_motion(b["bin"], out, board, cfg["samplerate"], base_extra, jobs)
         MO.findings(res["motion"], find, (base_res or {}).get("motion"))
+    if eq:
+        res["eq"] = run_eq(b["bin"], out, board, cfg["samplerate"], base_extra, jobs=jobs)
+        EQ.findings(res["eq"], find, (base_res or {}).get("eq"))
+        curves = {k: v for k, v in res["eq"].items() if v}
+        for k, v in ((base_res or {}).get("eq") or {}).items():
+            if v:
+                curves[f"{k} (before)"] = v
+        EQ.svg(curves, out / "eq.svg")
 
     # 3. timing (sequential, quiet machine)
     timing = []
@@ -213,6 +222,8 @@ def run_suite(sketch, out, board="seed", ctls=None, full_signals=False, asan=Tru
     _run_findings(runs, sigs, find)
     if baseline:
         res["baseline_diff"] = compare(base_res, res)
+        if base_res.get("eq"):
+            res["baseline_eq"] = base_res["eq"]
     (out / "results.json").write_text(json.dumps(res, indent=2, default=float))
     (out / "REPORT.md").write_text(report_md(res))
     return res
@@ -256,6 +267,28 @@ def run_motion(binary, out, board, sr, base_extra, jobs=None):
     if audio.get("decay") is not None:
         m["decay"] = MO.decay_times(audio["decay"], sr)
     return m
+
+
+def run_eq(binary, out, board, sr, base_extra=(), settings=EQ.SETTINGS, jobs=None):
+    """White noise through each setting (a control preset name or a .ctl file): {setting: band gains}."""
+    d = out / "eq"
+    noise = EQ.make_noise(d, sr)
+    x, _ = S.read_wav(noise)
+
+    def do(ctl):
+        name = ctl if ctl in C.PRESETS else Path(ctl).stem
+        ev, _ = C.load(ctl, board, duration=EQ.NOISE_S)
+        evf = d / f"{name}.txt"
+        C.write_events(ev, evf)
+        wav = d / f"{name}.wav"
+        r = run_one(binary, noise, wav, evf, base_extra)
+        if r["rc"] != 0 or not wav.exists():
+            return name, None
+        y, _ = S.read_wav(wav)
+        return name, (EQ.response(x, y, sr) if np.all(np.isfinite(y)) else None)
+
+    with ThreadPoolExecutor(max_workers=jobs or os.cpu_count() or 4) as ex:
+        return dict(ex.map(do, settings))
 
 
 def _run_findings(runs, sigs, find):
@@ -394,6 +427,14 @@ def report_md(res):
             k = min(wb, key=lambda q: wb[q]["deep_dip_db"])
             L += [f"Level wobble on a steady note: noon {wb.get('noon', {}).get('wobble_pp_db', '-')} dB peak-to-peak; "
                   f"deepest dips at {k} ({wb[k]['deep_dip_db']} dB, 1st percentile). Compare against a baseline."]
+        L.append("")
+    if res.get("eq"):
+        base_eq = (res.get("baseline_eq") or None)
+        L += ["## EQ response", "",
+              "Gain against the input in dB, white noise averaged over 7 s, 1/3-octave bands (a few shown). "
+              "Chart with every band: `eq.svg` next to this report. Holes = bands more than "
+              f"{EQ.HOLE_DB:g} dB under the effect's own median level.", ""]
+        L += EQ.table_md(res["eq"], base_eq)
         L.append("")
     L += ["## Renders", "",
           "| ctl | signal | peak dBFS | gain dB | clicks | clipped | tail→-60 s | end dBFS | THD % | alias dB | host p99 % |",

@@ -59,6 +59,11 @@ The **Movement and tail** section has three checks:
 
 Decay and wobble only mean something against a baseline, so always test with `--baseline`. A decay WARN usually means the interpolation in a feedback loop is losing the top end on every pass. A wobble WARN means the modulation now cancels the signal more, which can follow a change of sample rate, interpolation or depth. Ears catch both sooner than spectra do.
 
+The **EQ response** section shows the gain per 1/3-octave band at noon, min and max, with a chart in `eq.svg`:
+- An **EQ hole** INFO is a valley with louder bands on both sides. A phaser makes these on purpose. Anywhere else, check whether a split, filter or delay turns the phase of a band and is then mixed back with the dry (fix: run the dry through the same allpass).
+- An **EQ changed** WARN against a baseline means a band moved more than 3 dB. Say in the hand-off whether that was intended.
+- When the user asks for an EQ, frequency response or tone chart, run `./daisyrig eq SKETCH --board B [--vs OLD] [--ctl setting.ctl]` and show the chart from `eq.svg`, or the numbers from `eq.json`.
+
 Heuristic flags (clicks, tails, idle noise) need confirming. Open the render
 in `renders/<ctl>/<signal>.wav` at the flagged time. Measure with
 `./daisyrig analyze`, or with numpy around that sample index: |second
