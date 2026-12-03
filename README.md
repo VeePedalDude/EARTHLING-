@@ -69,7 +69,7 @@ on hardware, and audio timing stays sample-exact.
 ```
 daisyrig setup [--hw]                  # --hw also installs arduino-cli + STM32 core for hwcheck
 daisyrig test SKETCH [--board B] [--ctl file.ctl] [--full] [--hw]
-                     [--baseline old/results.json] [--save-baseline f] [--strict]
+                     [--baseline old/results.json] [--save-baseline f] [--strict] [--no-motion]
 daisyrig build SKETCH [-o bin] [--asan]
 daisyrig run BIN in.wav out.wav [--ctl preset|file] [--board B] [--block N] [--adc-noise LSB] [--ftz]
 daisyrig analyze out.wav [--ref in.wav]
@@ -98,6 +98,10 @@ on mono mode: only `in[0]` gets signal, only `out[0]` is measured, and leaving
 2. **Memory**: static RAM vs SDRAM from the sketch's own objects, with the biggest buffers listed.
 3. **Render matrix**: every signal at `noon`, and the quick set under `min`, `max`, `sweep`, `twiddle`, plus `footswitch`/`toggles` on boards that have them. Two more runs use jittery ADC (2 LSB noise).
 4. **Per-render checks**: NaN/Inf (with the first time it happens), samples left unwritten by the callback, heap allocation / `delay()` / `Serial` inside the callback, clipping, DC, clicks (on sine, sweep and silence), idle noise, tails and self-oscillation, THD and aliasing on sines, latency from the impulse, gain, and spectral centroid.
+4b. **Movement and tail** (skip with `--no-motion`):
+    - **Knob junk:** a steady 220 Hz sine goes in while each pot moves (slow ramps and jumps). The level above 3 kHz while it moves is compared with renders where the pot is held still at the same positions. Stepped delay changes, stair-stepped reads and zipper noise show up here, even in a long tail, while a setting that is simply brighter doesn't. WARN when the moving level is over -60 dBFS and more than 15 dB above held still.
+    - **Decay per band:** T60 per octave band (250 Hz-8 kHz) from a 20 s impulse at noon. With `--baseline`, any band that changes by more than 15% is a WARN. This catches interpolation that dulls a feedback loop's top end, for example.
+    - **Wobble:** level dips on a steady note, at noon and at each held-still setting. With `--baseline`, a deep dip (1st percentile) more than 2 dB deeper is a WARN, which means the modulation is cancelling the signal more than before.
 5. **Determinism**: the same render twice must be bit-identical.
 6. **AddressSanitizer + UBSan** build, run on the quick set.
 7. **CPU**: host time per block, measured on a quiet sequential run.
