@@ -1,0 +1,157 @@
+// -----------------------------------------------------------------------------
+// Created by VeePedalDude - veepedaldude@gmail.com
+// Free and open source, shared with the DIY pedal community for the love of the
+// craft. I make nothing from it. Questions, ideas, or just want to connect?
+// Email me anytime.
+// -----------------------------------------------------------------------------
+// ZETA - Riemann-zero chorus, PedalPCB Terrarium / DaisyDuino.
+// Mono guitar, 48 kHz, default audio block; internal modulation tick 32 samples.
+// A1 Rate, A2 Depth, A3 Order, A4 Decay, A5 Spread, A6 Mix.
+// D10 selects one/three voices (OFF/ON); D9-D7 and FS2 unused.
+// D25 bypass, D22 effect, D23 primary oscillator phase.
+// Flow: [1 zeta modulation] -> [2 fractional delay ensemble] -> [3 mix] -> bypass.
+#include "DaisyDuino.h"
+#include "TerrariumDuino.h"
+
+// TWEAK ZONE
+constexpr size_t ORDER = 8;
+constexpr size_t VOICES = 3;
+constexpr size_t TICK = 32; // samples, safe 16..64
+constexpr size_t BUFFER = 4096; // samples, > maximum delay at 48 kHz
+const float ZEROS[ORDER] = {14.134725f,21.022040f,25.010858f,30.424876f,
+  32.935062f,37.586178f,40.918719f,43.327073f}; // imaginary parts
+const float RATE_MIN = 0.002f, RATE_MAX = 0.05f; // Hz per zero, safe .001.. .08
+const float DEPTH_MAX = 7.0f; // ms, safe 0..7
+const float CENTER_MS = 12.0f; // ms, must exceed depth by at least 1 ms
+const float SPREAD_MS = 8.0f; // ms, safe 0..15
+const float DECAY_MAX = 2.0f; // exponent, safe 0..3
+const float GLIDE_MS = 50.0f; // ms, safe 20..150
+const float MIX_MAX = 1.0f; // fraction, safe 0..1
+const float PHASE_SPREAD = 0.333333333f; // cycles per voice, safe 0..0.5
+const float TWO_PI = 6.28318530718f;
+
+// PINS: managed by TerrariumDuino.h.
+Terrarium terrarium;
+DaisyHardware hw;
+float sr = 48000.0f;
+float RateTarget(float k) { return RATE_MIN * powf(RATE_MAX / RATE_MIN, k); }
+float DepthTarget(float k) { return DEPTH_MAX * k; }
+float OrderTarget(float k) { return 1.0f + float(ORDER - 1) * k; }
+float DecayTarget(float k) { return DECAY_MAX * k; }
+float SpreadTarget(float k) { return k; }
+float MixTarget(float k) { return MIX_MAX * k; }
+
+// 1. Eight phase-continuous oscillators, normalized weighted sum.
+// Fractional order fades the next oscillator in instead of switching it abruptly.
+// Trig and pow execute at the internal control rate, not on every sample.
+struct ZetaMod {
+  float phase[ORDER] = {};
+  float current[VOICES] = {}, step[VOICES] = {};
+  float rate = RATE_MIN, depth = 0.0f, order = 1.0f, decay = 0.0f, spread = 0.0f;
+  float glide = 0.0f;
+  size_t remaining = 0;
+  void Init() {
+    glide = 1.0f - expf(-1000.0f * float(TICK) / (GLIDE_MS * sr));
+    rate = RateTarget(terrarium.Knob(KNOB_1));
+    depth = DepthTarget(terrarium.Knob(KNOB_2));
+    order = OrderTarget(terrarium.Knob(KNOB_3));
+    decay = DecayTarget(terrarium.Knob(KNOB_4));
+    spread = SpreadTarget(terrarium.Knob(KNOB_5));
+    for (size_t v = 0; v < VOICES; ++v) current[v] = CENTER_MS + spread * SPREAD_MS * float(v) / float(VOICES - 1);
+  }
+  void Process(float r, float d, float n, float e, float s) {
+    if (remaining == 0) {
+      rate += glide * (r - rate);
+      depth += glide * (d - depth);
+      order += glide * (n - order);
+      decay += glide * (e - decay);
+      spread += glide * (s - spread);
+      float sums[VOICES] = {}, norm = 0.0f;
+      for (size_t j = 0; j < ORDER; ++j) {
+        phase[j] += ZEROS[j] * rate * float(TICK) / sr;
+        phase[j] -= floorf(phase[j]);
+        const float active = fminf(1.0f, fmaxf(0.0f, order - float(j)));
+        const float w = active * powf(float(j + 1), -decay);
+        norm += w;
+        for (size_t v = 0; v < VOICES; ++v) {
+          const float offset = spread * PHASE_SPREAD * float(v) * float(j + 1);
+          sums[v] += w * sinf(TWO_PI * (phase[j] + offset));
+        }
+      }
+      for (size_t v = 0; v < VOICES; ++v) {
+        const float base = CENTER_MS + spread * SPREAD_MS * float(v) / float(VOICES - 1);
+        const float target = base + depth * sums[v] / fmaxf(norm, 1.0f);
+        step[v] = (target - current[v]) / float(TICK);
+      }
+      remaining = TICK;
+    }
+    for (size_t v = 0; v < VOICES; ++v) current[v] += step[v];
+    --remaining;
+  }
+} mod;
+
+// 2. Shared delay memory; three fractional reads and one write.
+// Convex interpolation and averaging preserve peak headroom.
+struct Ensemble {
+  daisysp::DelayLine<float, BUFFER> line;
+  float voices = 0.0f, glide = 0.0f;
+  void Init() {
+    line.Init();
+    glide = 1.0f - expf(-1000.0f / (GLIDE_MS * sr));
+  }
+  float Process(float x, bool multi) {
+    voices += glide * ((multi ? 1.0f : 0.0f) - voices);
+    float taps[VOICES];
+    for (size_t v = 0; v < VOICES; ++v) {
+      const float samples = fminf(float(BUFFER - 2), fmaxf(1.0f, mod.current[v] * sr * 0.001f));
+      taps[v] = line.Read(samples);
+    }
+    line.Write(x);
+    const float average = (taps[0] + taps[1] + taps[2]) / float(VOICES);
+    return taps[0] + voices * (average - taps[0]);
+  }
+} ensemble;
+
+// 3. Smooth dry/wet blend.
+struct Mixer {
+  float mix = 0.0f, glide = 0.0f;
+  void Init() {
+    mix = MixTarget(terrarium.Knob(KNOB_6));
+    glide = 1.0f - expf(-1000.0f / (GLIDE_MS * sr));
+  }
+  float Process(float dry, float wet, float target) {
+    mix += glide * (target - mix);
+    return dry + mix * (wet - dry);
+  }
+} mixer;
+
+void AudioCallback(float **in, float **out, size_t size) {
+  terrarium.Process();
+  const float r = RateTarget(terrarium.Knob(KNOB_1));
+  const float d = DepthTarget(terrarium.Knob(KNOB_2));
+  const float n = OrderTarget(terrarium.Knob(KNOB_3));
+  const float e = DecayTarget(terrarium.Knob(KNOB_4));
+  const float s = SpreadTarget(terrarium.Knob(KNOB_5));
+  const float m = MixTarget(terrarium.Knob(KNOB_6));
+  const bool multi = terrarium.Switch(SWITCH_1);
+  for (size_t i = 0; i < size; ++i) {
+    const float dry = in[0][i];
+    mod.Process(r, d, n, e, s); // 1
+    const float wet = ensemble.Process(dry, multi); // 2
+    const float mixed = mixer.Process(dry, wet, m); // 3
+    out[0][i] = terrarium.Output(dry, mixed);
+    out[1][i] = out[0][i];
+  }
+  terrarium.SetLed(LED_2, mod.phase[0] < 0.5f);
+}
+
+void setup() {
+  hw = DAISY.init(DAISY_SEED, AUDIO_SR_48K);
+  sr = DAISY.get_samplerate();
+  terrarium.Init();
+  mod.Init();
+  ensemble.Init();
+  mixer.Init();
+  DAISY.begin(AudioCallback);
+}
+void loop() { terrarium.Poll(); }
