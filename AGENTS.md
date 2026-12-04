@@ -49,6 +49,9 @@ can see.
   - `Process()` at the top of the callback
   - `Output(dry, wet)` for every sample, which gives FS1 bypass with a 10 ms crossfade
 - Don't reimplement pins, debouncing or bypass in the sketch.
+- Reading the controls directly instead of through `TerrariumDuino.h` is a special rule: do it only when the user requests it (for example release-based footswitch combos or custom knob calibration).
+- Deliver shared builds as one self-contained `.ino`: paste `TerrariumDuino.h` into the sketch's PINS section unchanged, drop the `#include`, and check the render is identical to the two-file build (`daisyrig null`). Builders may not know how to keep a header beside the sketch.
+- A toggle used as a scroll switch that double-steps is a code issue, not hardware. `daisy::Switch::Pressed()` needs 8 steady reads to turn on but drops on the first bounce, so one flip can count twice. Add a symmetric hold on top of `Switch()` (the change must stay put ~20 ms before it counts) rather than rewriting the control reading.
 - The pedal is mono: process `in[0]`, write `out[0]`, then copy it to `out[1]`.
 - Test with `--board terrarium`. Pins and sources are in `docs/TERRARIUM.md`.
 
