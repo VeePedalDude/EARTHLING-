@@ -20,7 +20,10 @@
 // Suggested starting point: all knobs noon, D10 ON.
 // This is not a proof of the Riemann hypothesis.
 // Revision 2: avoid Arduino TWO_PI macro; float-only interpolated sine LUT.
-// Validation: Daisy compilation and daisyrig render not verified.
+// Revision 3: interpolate precomputed decay weights; preserve rate mapping.
+// Surrogate C++ modulation comparison: six 10-second cases, 0 nonfinite/over-range
+// samples, worst moving-control RMS difference -93.5 dBFS versus revision 2.
+// Validation: full Daisy compilation and daisyrig render not verified.
 // Test: ./daisyrig test effects/ZETA --board terrarium --hw
 
 // BEGIN EMBEDDED TERRARIUM HARDWARE SUPPORT
@@ -128,6 +131,15 @@ const float PHASE_SPREAD = 0.333333333f; // cycles per voice, safe 0..0.5
 constexpr size_t ZETA_LUT_SIZE = 1024; // power of two, samples per cycle
 const float ZETA_TAU_F = 6.28318530718f; // float only; Arduino macro avoided
 float zetaSineTable[ZETA_LUT_SIZE + 1];
+constexpr size_t ZETA_DECAY_STEPS = 128; // interpolation intervals across 0..DECAY_MAX
+float zetaWeightTable[ZETA_DECAY_STEPS + 1][ORDER];
+void InitZetaWeights() {
+  for (size_t i = 0; i <= ZETA_DECAY_STEPS; ++i) {
+    const float exponent = DECAY_MAX * float(i) / float(ZETA_DECAY_STEPS);
+    for (size_t j = 0; j < ORDER; ++j)
+      zetaWeightTable[i][j] = powf(float(j + 1), -exponent);
+  }
+}
 
 void InitZetaSine() {
   for (size_t i = 0; i < ZETA_LUT_SIZE; ++i)
@@ -157,7 +169,7 @@ float MixTarget(float k) { return MIX_MAX * k; }
 
 // 1. Eight phase-continuous oscillators, normalized weighted sum.
 // Fractional order fades the next oscillator in instead of switching it abruptly.
-// Sine LUT generated once in setup; weight powf runs at the internal control rate.
+// Sine and decay-weight LUTs generated once in setup.
 struct ZetaMod {
   float phase[ORDER] = {};
   float current[VOICES] = {}, step[VOICES] = {};
@@ -181,11 +193,16 @@ struct ZetaMod {
       decay += glide * (e - decay);
       spread += glide * (s - spread);
       float sums[VOICES] = {}, norm = 0.0f;
+      const float weightPos = fminf(float(ZETA_DECAY_STEPS), fmaxf(0.0f, decay * (float(ZETA_DECAY_STEPS) / DECAY_MAX)));
+      const size_t weightIndex = static_cast<size_t>(fminf(weightPos, float(ZETA_DECAY_STEPS - 1)));
+      const float weightFrac = weightPos - float(weightIndex);
       for (size_t j = 0; j < ORDER; ++j) {
         phase[j] += ZEROS[j] * rate * float(TICK) / sr;
         if (phase[j] >= 1.0f) phase[j] -= 1.0f;
         const float active = fminf(1.0f, fmaxf(0.0f, order - float(j)));
-        const float w = active * powf(float(j + 1), -decay);
+        const float lo = zetaWeightTable[weightIndex][j];
+        const float hi = zetaWeightTable[weightIndex + 1][j];
+        const float w = active * (lo + weightFrac * (hi - lo));
         norm += w;
         for (size_t v = 0; v < VOICES; ++v) {
           const float offset = spread * PHASE_SPREAD * float(v) * float(j + 1);
@@ -264,6 +281,7 @@ void setup() {
   sr = DAISY.get_samplerate();
   terrarium.Init();
   InitZetaSine();
+  InitZetaWeights();
   mod.Init();
   ensemble.Init();
   mixer.Init();
