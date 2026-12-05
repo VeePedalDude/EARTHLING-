@@ -19,7 +19,8 @@
 // At maximum spread, nominal voice delays are 12, 16 and 20 ms.
 // Suggested starting point: all knobs noon, D10 ON.
 // This is not a proof of the Riemann hypothesis.
-// Validation: source only; Daisy compilation and daisyrig render not verified.
+// Revision 2: avoid Arduino TWO_PI macro; float-only interpolated sine LUT.
+// Validation: Daisy compilation and daisyrig render not verified.
 // Test: ./daisyrig test effects/ZETA --board terrarium --hw
 
 // BEGIN EMBEDDED TERRARIUM HARDWARE SUPPORT
@@ -124,9 +125,26 @@ const float DECAY_MAX = 2.0f; // exponent, safe 0..3
 const float GLIDE_MS = 50.0f; // ms, safe 20..150
 const float MIX_MAX = 1.0f; // fraction, safe 0..1
 const float PHASE_SPREAD = 0.333333333f; // cycles per voice, safe 0..0.5
-const float TWO_PI = 6.28318530718f;
+constexpr size_t ZETA_LUT_SIZE = 1024; // power of two, samples per cycle
+const float ZETA_TAU_F = 6.28318530718f; // float only; Arduino macro avoided
+float zetaSineTable[ZETA_LUT_SIZE + 1];
 
-// PINS: managed by TerrariumDuino.h.
+void InitZetaSine() {
+  for (size_t i = 0; i < ZETA_LUT_SIZE; ++i)
+    zetaSineTable[i] = sinf(ZETA_TAU_F * float(i) / float(ZETA_LUT_SIZE));
+  zetaSineTable[ZETA_LUT_SIZE] = zetaSineTable[0];
+}
+
+float ZetaSine(float cycles) {
+  // All callers supply nonnegative phase; wrap before indexing.
+  cycles -= float(static_cast<unsigned int>(cycles));
+  const float pos = cycles * float(ZETA_LUT_SIZE);
+  const size_t idx = static_cast<size_t>(pos) & (ZETA_LUT_SIZE - 1);
+  const float frac = pos - float(static_cast<size_t>(pos));
+  return zetaSineTable[idx] + frac * (zetaSineTable[idx + 1] - zetaSineTable[idx]);
+}
+
+// PINS: managed by embedded Terrarium hardware support.
 Terrarium terrarium;
 DaisyHardware hw;
 float sr = 48000.0f;
@@ -139,7 +157,7 @@ float MixTarget(float k) { return MIX_MAX * k; }
 
 // 1. Eight phase-continuous oscillators, normalized weighted sum.
 // Fractional order fades the next oscillator in instead of switching it abruptly.
-// Trig and pow execute at the internal control rate, not on every sample.
+// Sine LUT generated once in setup; weight powf runs at the internal control rate.
 struct ZetaMod {
   float phase[ORDER] = {};
   float current[VOICES] = {}, step[VOICES] = {};
@@ -165,13 +183,13 @@ struct ZetaMod {
       float sums[VOICES] = {}, norm = 0.0f;
       for (size_t j = 0; j < ORDER; ++j) {
         phase[j] += ZEROS[j] * rate * float(TICK) / sr;
-        phase[j] -= floorf(phase[j]);
+        if (phase[j] >= 1.0f) phase[j] -= 1.0f;
         const float active = fminf(1.0f, fmaxf(0.0f, order - float(j)));
         const float w = active * powf(float(j + 1), -decay);
         norm += w;
         for (size_t v = 0; v < VOICES; ++v) {
           const float offset = spread * PHASE_SPREAD * float(v) * float(j + 1);
-          sums[v] += w * sinf(TWO_PI * (phase[j] + offset));
+          sums[v] += w * ZetaSine(phase[j] + offset);
         }
       }
       for (size_t v = 0; v < VOICES; ++v) {
@@ -245,6 +263,7 @@ void setup() {
   hw = DAISY.init(DAISY_SEED, AUDIO_SR_48K);
   sr = DAISY.get_samplerate();
   terrarium.Init();
+  InitZetaSine();
   mod.Init();
   ensemble.Init();
   mixer.Init();
