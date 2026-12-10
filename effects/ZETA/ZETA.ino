@@ -24,9 +24,13 @@
 //   D22 LED_1  effect on              D23 LED_2  follows the modulation
 //
 // SIGNAL FLOW
-//   in -> [1 pre-conditioning] -> [2 chorus] -> [3 phaser] -> [4 filter]
-//      -> [5 tremolo] -> [6 post-conditioning] -> [7 mix] -> bypass -> out
-//   One ZETA engine drives stages 2-5, each from its own phase position.
+//   in -> [1 pre-conditioning] -> [1b zeta boost] -> [2 chorus] -> [3 phaser]
+//      -> [4 filter] -> [5 tremolo] -> [6 post-conditioning] -> [7 mix]
+//      -> bypass -> out
+//   One ZETA engine drives stages 1b-5, each from its own phase position.
+//   The boost's drive and level ride the tremolo's readout of the engine
+//   (scaled by A2): crests arrive hotter and denser, troughs softer, so the
+//   whole modulation reads deeper while the average level stays put.
 //
 // THE MATHS
 //   The Riemann zeta function's nontrivial zeros sit at 1/2 + i*g, with
@@ -169,6 +173,11 @@ const float RAMP_DOWN_MS     = 2500.0f; // ms to glide back. Safe 200..8000
 // --- 1 Pre-conditioning --------------------------------------------------------
 const float INPUT_TRIM_DB    = 0.0f;    // dB into the effect. Safe -12..+6
 const float DC_TRACK_HZ      = 5.0f;    // Hz, removes DC only (guitar lows untouched). Safe 2..15
+
+// --- 1b Zeta boost (always on; set both dB to 0 for a clean front end) ------
+const float BOOST_DB         = 6.0f;    // dB drive into the saturator at rest. Safe 0..18
+const float BOOST_SWING_DB   = 6.0f;    // dB the drive swings with the engine at full A2. Safe 0..12
+const float BOOST_LEVEL_FOLLOW = 1.0f;  // 0 = only the grit moves, 1 = the volume swings with it. Safe 0..1
 
 // --- 2 Chorus (fractional delay) ----------------------------------------------
 const float CHORUS_CENTER_MS = 10.0f;   // ms. Must exceed CHORUS_DEPTH_MS * Z_CEILING + 1. Safe 8..20
@@ -340,6 +349,35 @@ struct PreCondition {
   float Process(float x) { fonepole(dc, x, coef); return (x - dc) * trim; }
 };
 
+// 1b Zeta boost: drive into a smooth saturator, gain-matched back down.
+//   drive_dB = BOOST_DB + BOOST_SWING_DB * depth * Z, set once per engine tick
+//   and interpolated per sample. Small signals come out at unity (times the
+//   level-follow swing); peaks are rounded more as the engine crests.
+struct ZetaBoost {
+  float g_prev = 1.0f, g = 1.0f, comp_prev = 1.0f, comp = 1.0f;
+  float rest = 1.0f;
+  bool primed = false;
+  void Init() { rest = DbToGain(BOOST_DB); }
+  void SetMod(float z, float depth) {            // once per engine tick
+    const float gain = DbToGain(BOOST_DB + BOOST_SWING_DB * depth * z);
+    g_prev = g;
+    comp_prev = comp;
+    g = gain;
+    comp = powf(gain / rest, BOOST_LEVEL_FOLLOW) / gain;   // undo the drive, keep part of the swing
+    if (!primed) { g_prev = g; comp_prev = comp; primed = true; }
+  }
+  static float Saturate(float x) {               // tanh-shaped, rational (no tanhf per sample)
+    x = fclamp(x, -3.0f, 3.0f);
+    const float x2 = x * x;
+    return x * (27.0f + x2) / (27.0f + 9.0f * x2);
+  }
+  float Process(float x, float frac) const {
+    const float gi = g_prev + frac * (g - g_prev);
+    const float ci = comp_prev + frac * (comp - comp_prev);
+    return Saturate(x * gi) * ci;
+  }
+};
+
 // 2 Chorus: one fractional-delay voice against the dry, pitch wobble capped
 const size_t CHORUS_BUF = 2048;   // 42 ms at 48 kHz
 struct ZChorus {
@@ -448,6 +486,7 @@ struct DryWet {
 ZetaEngine engine;
 RateRamp ramp;
 PreCondition pre;
+ZetaBoost boost;
 ZChorus chorus;
 Phaser6 phaser;
 ResFilter filter_lp;
@@ -490,6 +529,7 @@ void AudioCallback(float** in, float** out, size_t size) {
       engine.Tick(rate_hz, order_s, decay_s, spread_s);
       phaser_depth = phaser.CapDepth(depth_s, engine.slope_bound);
       trem.SetDepth(depth_s);
+      boost.SetMod(engine.z[2], depth_s);           // in step with the tremolo readout
       filter_lp.SetMod(engine.z[3], filter_lp.CapDepth(depth_s, engine.slope_bound));
       terrarium.SetLed(LED_2, terrarium.EffectOn() && engine.z[0] > 0.0f);
     }
@@ -498,6 +538,7 @@ void AudioCallback(float** in, float** out, size_t size) {
 
     const float dry = in[0][i];
     float x = pre.Process(dry);                                                   // 1
+    x = boost.Process(x, frac);                                                   // 1b
     x = chorus.Process(x, engine.Read(0, frac), depth_s, engine.slope_bound, on_ch); // 2
     x = phaser.Process(x, engine.Read(1, frac), phaser_depth, on_ph);             // 3
     x = filter_lp.Process(x, on_fi);                                              // 4
@@ -528,6 +569,7 @@ void setup() {
   spread_s = SpreadTarget(terrarium.Knob(KNOB_5));
   ramp.Init(tick_rate);
   pre.Init();
+  boost.Init();
   chorus.Init();
   phaser.Init();
   filter_lp.Init();
