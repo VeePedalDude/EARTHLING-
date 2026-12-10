@@ -33,6 +33,10 @@
 //   whole modulation reads deeper while the average level stays put.
 //   The post boost (same A5) drives the processed sound again, riding the
 //   filter's readout; DRIVE_MAKEUP_DB holds the level as A5 turns up.
+//   Filter colour: beside the low-pass, narrow resonant peaks sit at the
+//   cutoff x g_2/g_1, g_3/g_1, g_4/g_1 (x1.49, x1.77, x2.15), inharmonic
+//   overtones that ride every sweep. A4 weights them (g_1/g_k)^s like the
+//   oscillators, A3 fades them in, so order 1 is the plain filter.
 //   Phaser: each all-pass stage k sits at its own zero ratio g_k / g_1 around
 //   the sweep, so the notches fall at non-harmonic spacings.
 //   AUDIO layer: zeros 9-16 run as a second bank at audio rate, locked to
@@ -220,6 +224,8 @@ const float FILTER_CENTER_HZ = 2200.0f; // Hz, cutoff with the engine at zero. S
 const float FILTER_OCTAVES   = 2.0f;    // octaves either side at full depth. Safe 0.5..2.5
 const float FILTER_RES       = 0.3f;    // resonance 0..1. Safe 0..0.55
 const float FILTER_LEVEL_DB  = -2.0f;   // dB, evens out the resonant bump. Safe -6..0
+const float FILTER_COLOR     = 0.5f;    // level of the zeta resonance peaks. Safe 0..1
+const float FILTER_COLOR_RES = 0.6f;    // resonance of the peaks (narrower = more ring). Safe 0.3..0.8
 const float FILTER_MAX_OCT_S = 80.0f;   // octaves/s sweep-speed ceiling (fast + complex). Safe 40..150
 const float FILTER_MIN_HZ    = 300.0f;  // Hz, hard floor. Safe 150..600
 const float FILTER_MAX_HZ    = 12000.0f;// Hz, hard ceiling. Safe 6000..15000
@@ -513,16 +519,36 @@ struct Phaser6 {
 // 4 Resonant low-pass filter: DaisySP Svf's double-sampled Chamberlin maths,
 //   with the cutoff coefficient read from a table every sample. Svf::SetFreq
 //   costs a sinf + powf per call, too much at audio rate (measured reason).
+static const int COLOR_PEAKS = 3;   // zeros 2..4
 struct ResFilter {
   float low = 0.0f, band = 0.0f, damp_res = 1.0f, level = 1.0f;
   float center_oct = 0.0f, span_oct = 1.0f;   // log2 positions vs FILTER_MIN_HZ
+  float pk_low[COLOR_PEAKS] = {0}, pk_band[COLOR_PEAKS] = {0};
+  float pk_pos[COLOR_PEAKS] = {0};            // table offset of each peak (log2 g_k/g_1)
+  float pk_gain[COLOR_PEAKS] = {0};           // set per tick from A3/A4
+  float damp_pk = 1.0f;
   Enable en;
   void Init() {
     damp_res = 2.0f * (1.0f - powf(FILTER_RES, 0.25f));
+    damp_pk = 2.0f * (1.0f - powf(FILTER_COLOR_RES, 0.25f));
+    for (int k = 0; k < COLOR_PEAKS; k++) pk_pos[k] = log2f(ZETA_GAMMA[k + 1] / ZETA_GAMMA[0]);
     center_oct = log2f(FILTER_CENTER_HZ / FILTER_MIN_HZ);
     span_oct = log2f(FILTER_MAX_HZ / FILTER_MIN_HZ);
+    for (int k = 0; k < COLOR_PEAKS; k++) pk_pos[k] /= span_oct;
     level = DbToGain(FILTER_LEVEL_DB);
     en.Init();
+  }
+  // once per engine tick: peak k weighted like oscillator k+1, faded in by order
+  void SetColor(float order, float decay) {
+    const float wpos = fclamp(decay, 0.0f, 1.0f) * (float)WEIGHT_STEPS;
+    int wi = (int)wpos;
+    if (wi > WEIGHT_STEPS - 1) wi = WEIGHT_STEPS - 1;
+    const float wf = wpos - (float)wi;
+    for (int k = 0; k < COLOR_PEAKS; k++) {
+      const int j = k + 1;
+      const float w = weight_lut[wi][j] + wf * (weight_lut[wi + 1][j] - weight_lut[wi][j]);
+      pk_gain[k] = FILTER_COLOR * fclamp(order - (float)j, 0.0f, 1.0f) * w * damp_pk;   // damp_pk: unity peak
+    }
   }
   // depth after the sweep-speed ceiling; slope = engine |dZ/dt| bound (per second)
   float CapDepth(float depth, float slope) const {
@@ -531,7 +557,8 @@ struct ResFilter {
   }
   // oct = cutoff offset from FILTER_CENTER_HZ in octaves (slow + audio layer)
   float Process(float x, float oct, bool on) {
-    const float f = LutRead(svf_lut, FILTER_LUT_N, (center_oct + oct) / span_oct);
+    const float pos = (center_oct + oct) / span_oct;
+    const float f = LutRead(svf_lut, FILTER_LUT_N, pos);
     const float damp = fminf(damp_res, fminf(2.0f, 2.0f / f - f * 0.5f));
     float out_low = 0.0f;
     for (int k = 0; k < 2; k++) {                // two passes, as Svf does
@@ -541,7 +568,24 @@ struct ResFilter {
       band += f * high;
       out_low += 0.5f * low;
     }
-    return en.Mix(x, level * out_low, on);
+    float color = 0.0f;                          // zeta resonance peaks (band-pass, parallel)
+    for (int k = 0; k < COLOR_PEAKS; k++) {
+      if (pk_gain[k] <= 0.0f) continue;
+      const float fk = LutRead(svf_lut, FILTER_LUT_N, pos + pk_pos[k]);
+      const float dk = fminf(damp_pk, fminf(2.0f, 2.0f / fk - fk * 0.5f));
+      float out_band = 0.0f;
+      for (int n = 0; n < 2; n++) {
+        const float notch = x - dk * pk_band[k];
+        pk_low[k] += fk * pk_band[k];
+        const float high = notch - pk_low[k];
+        pk_band[k] += fk * high;
+        out_band += 0.5f * pk_band[k];
+      }
+      color += pk_gain[k] * out_band;
+    }
+    // peaks sit above the cutoff, where the low-pass is ~180 deg behind:
+    // subtracting them makes them add to it instead of notching it out
+    return en.Mix(x, level * (out_low - color), on);
   }
 };
 
@@ -638,6 +682,7 @@ void AudioCallback(float** in, float** out, size_t size) {
       audio_layer.Tick(rate_s, order_s, decay_s);
       phaser_depth = phaser.CapDepth(depth_s, engine.slope_bound);
       filter_depth = filter_lp.CapDepth(depth_s, engine.slope_bound);
+      filter_lp.SetColor(order_s, decay_s);
       trem.SetDepth(depth_s);
       boost.SetMod(engine.z[2], depth_s, drive_s);  // in step with the tremolo readout
       post_boost.SetMod(engine.z[3], depth_s, PostDriveTarget(drive_k));   // rides the filter readout
