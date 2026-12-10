@@ -239,7 +239,7 @@ const float TREM_DEPTH_MAX   = 0.9f;    // fraction of volume removed at full de
 const float TREM_MAKEUP      = 0.5f;    // 0 = none, 1 = average loudness fully restored. Safe 0..1
 
 // --- 8 Post boost + limiter (after the mix) ------------------------------------
-const float POST_BOOST_DB    = 3.0f;    // dB, gain at the output, before the limiter (set by test). Safe -12..+12
+const float POST_BOOST_DB    = 0.0f;    // dB, gain at the output, before the limiter. Safe -12..+12
 const float LIMIT_KNEE       = 0.8f;    // output level where soft limiting starts. Safe 0.5..0.9
 const float LIMIT_CEIL       = 0.95f;   // output never exceeds this. Safe 0.8..0.99
 
