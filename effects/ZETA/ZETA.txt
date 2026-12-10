@@ -21,6 +21,7 @@
 //   D9  SWITCH_2  Tremolo on/off      D10 SWITCH_1  Resonant filter on/off
 //   D25 FOOTSWITCH_1  bypass (10 ms crossfade)
 //   D26 FOOTSWITCH_2  hold = rate ramps up; release = glides back to A1
+//                     tap  = STEP mode on/off (zero-crossing clock, below)
 //   D22 LED_1  effect on              D23 LED_2  follows the modulation
 //
 // SIGNAL FLOW
@@ -31,6 +32,13 @@
 //   The boost's drive and level ride the tremolo's readout of the engine
 //   (scaled by A2): crests arrive hotter and denser, troughs softer, so the
 //   whole modulation reads deeper while the average level stays put.
+//   Phaser: each all-pass stage k sits at its own zero ratio g_k / g_1 around
+//   the sweep, so the notches fall at non-harmonic spacings.
+//   STEP mode: every zero crossing of the engine is a clock tick. Each tick
+//   moves the filter to the next zero's ratio (A3 sets how many zeros the
+//   sequence cycles through) and flips the tremolo between full and dipped.
+//   The crossings never repeat a pattern, so the rhythm is deterministic but
+//   never loops.
 //
 // THE MATHS
 //   The Riemann zeta function's nontrivial zeros sit at 1/2 + i*g, with
@@ -169,6 +177,14 @@ const float RAMP_MULT        = 3.0f;    // rate x this while held. Safe 1.5..6
 const float RAMP_CEIL_HZ     = 10.0f;   // Hz, ramp never pushes zero 1 above this. Safe 5..15
 const float RAMP_UP_MS       = 1500.0f; // ms to reach full ramp. Safe 200..5000
 const float RAMP_DOWN_MS     = 2500.0f; // ms to glide back. Safe 200..8000
+const float TAP_MAX_MS       = 300.0f;  // ms, FS2 presses shorter than this toggle STEP. Safe 150..500
+
+// --- STEP mode (zero-crossing clock) ------------------------------------------
+const float STEP_HYSTERESIS  = 0.05f;   // engine units around zero, stops chatter. Safe 0.01..0.2
+const float STEP_GLIDE_MS    = 8.0f;    // ms, filter glide between steps. Safe 2..50
+const float STEP_GATE_MS     = 8.0f;    // ms, tremolo edge between full and dipped. Safe 1..20
+const float STEP_MIN_MS      = 60.0f;   // ms, shortest gap between clock ticks (caps fast rates). Safe 30..200
+const float STEP_FADE_MS     = 30.0f;   // ms, blend when STEP is switched. Safe 10..100
 
 // --- 1 Pre-conditioning --------------------------------------------------------
 const float INPUT_TRIM_DB    = 0.0f;    // dB into the effect. Safe -12..+6
@@ -192,6 +208,7 @@ const float PHASER_HIGH_HZ   = 4000.0f; // Hz, top of the sweep range. Safe 1500
 const float PHASER_FEEDBACK  = 0.35f;   // resonance. Safe 0..0.6
 const float PHASER_MAX_OCT_S = 80.0f;   // octaves/s sweep-speed ceiling (fast + complex). Safe 40..150
 const float PHASER_LEVEL_DB  = 3.0f;    // dB, makes up what the notches remove. Safe 0..6
+const float PHASER_ZETA_SPACING = 1.0f; // 0 = classic (all stages together), 1 = stages at zero ratios. Safe 0..1.5
 
 // --- 4 Resonant filter (low-pass) ----------------------------------------------
 const float FILTER_CENTER_HZ = 2200.0f; // Hz, cutoff with the engine at zero. Safe 800..4000
@@ -408,8 +425,17 @@ struct ZChorus {
 struct Phaser6 {
   float s[PHASER_STAGES] = {0};
   float fb = 0.0f, level = 1.0f, oct_span = 1.0f;
+  float offset[PHASER_STAGES] = {0};   // per-stage sweep offset (table units) from the zero ratios
   Enable en;
-  void Init() { en.Init(); level = DbToGain(PHASER_LEVEL_DB); oct_span = log2f(PHASER_HIGH_HZ / PHASER_LOW_HZ); }
+  void Init() {
+    en.Init();
+    level = DbToGain(PHASER_LEVEL_DB);
+    oct_span = log2f(PHASER_HIGH_HZ / PHASER_LOW_HZ);
+    float mean = 0.0f;
+    for (int k = 0; k < PHASER_STAGES; k++) { offset[k] = log2f(ZETA_GAMMA[k] / ZETA_GAMMA[0]); mean += offset[k]; }
+    mean /= (float)PHASER_STAGES;
+    for (int k = 0; k < PHASER_STAGES; k++) offset[k] = PHASER_ZETA_SPACING * (offset[k] - mean) / oct_span;
+  }
   // sweep depth after the speed ceiling; slope = engine |dZ/dt| bound (per second)
   float CapDepth(float depth, float slope) const {
     const float oct_per_s = 0.5f * depth * slope / Z_CEILING * oct_span;
@@ -417,9 +443,9 @@ struct Phaser6 {
   }
   float Process(float x, float z, float depth, bool on) {
     const float pos = 0.5f + 0.5f * depth * z / Z_CEILING;
-    const float a = LutRead(allpass_lut, ALLPASS_LUT_N, pos);
     float y = x + PHASER_FEEDBACK * fb;
     for (int i = 0; i < PHASER_STAGES; i++) {   // y = a*x + s; s = x - a*y
+      const float a = LutRead(allpass_lut, ALLPASS_LUT_N, pos + offset[i]);
       const float out = a * y + s[i];
       s[i] = y - a * out;
       y = out;
@@ -427,6 +453,39 @@ struct Phaser6 {
     fb = SoftClip(y);
     return en.Mix(x, 0.5f * level * (x + y), on);
   }
+};
+
+// STEP mode: the engine's zero crossings as a clock (ticks at engine rate)
+struct ZeroClock {
+  float ratio_log[ZETA_N] = {0};   // log2(g_k / g_1)
+  int index = 0, sign = 1;
+  float filter_z = -1.0f, filter_target = -1.0f, gate = 1.0f, gate_s = 1.0f;
+  float blend = 0.0f, glide = 0.1f, gate_coef = 0.01f, blend_coef = 0.01f;
+  int since = 0, min_ticks = 1;   // engine ticks since the last clock tick
+  void Init(float tick_rate) {
+    for (int k = 0; k < ZETA_N; k++) ratio_log[k] = log2f(ZETA_GAMMA[k] / ZETA_GAMMA[0]);
+    glide = CoefFromMs(STEP_GLIDE_MS, tick_rate);
+    blend_coef = CoefFromMs(STEP_FADE_MS, tick_rate);
+    gate_coef = CoefFromMs(STEP_GATE_MS, sample_rate);
+    min_ticks = (int)(STEP_MIN_MS * 0.001f * tick_rate);
+  }
+  // once per engine tick: z = engine readout 0, order = A3 (1..8)
+  void Tick(float z, float order, bool step_on) {
+    if (since < min_ticks) since++;
+    const bool crossed = (sign > 0 && z < -STEP_HYSTERESIS) || (sign < 0 && z > STEP_HYSTERESIS);
+    if (crossed) sign = -sign;                   // always track the sign
+    if (crossed && since >= min_ticks) {         // ...but tick no faster than STEP_MIN_MS
+      since = 0;
+      int count = (int)(order + 0.5f);
+      if (count < 2) count = 2;
+      index = (index + 1) % count;
+      filter_target = 2.0f * ratio_log[index] / ratio_log[count - 1] - 1.0f;   // -1..+1 across the used zeros
+      gate = -gate;
+    }
+    fonepole(filter_z, filter_target, glide);
+    fonepole(blend, step_on ? 1.0f : 0.0f, blend_coef);
+  }
+  float Gate() { fonepole(gate_s, gate, gate_coef); return gate_s; }   // per sample
 };
 
 // 4 Resonant low-pass filter (DaisySP Svf), cutoff set once per engine tick
@@ -485,6 +544,7 @@ struct DryWet {
 
 ZetaEngine engine;
 RateRamp ramp;
+ZeroClock zclock;
 PreCondition pre;
 ZetaBoost boost;
 ZChorus chorus;
@@ -507,6 +567,8 @@ float rate_s = 0.5f, depth_s = 0.5f, order_s = 1.0f, decay_s = 0.0f, spread_s = 
 float phaser_depth = 0.5f;   // depth_s after the phaser speed ceiling
 float rate_coef = 0.01f, param_coef = 0.01f;
 int tick_pos = ZETA_TICK;   // forces an engine tick on the first sample
+bool step_mode = false;     // FS2 tap toggles
+float fs2_held_ms = 0.0f, block_ms = 1.0f;
 
 // =============================================================================
 // AUDIO (48-sample blocks; engine ticks every ZETA_TICK samples)
@@ -516,6 +578,14 @@ void AudioCallback(float** in, float** out, size_t size) {
   const bool on_ch = terrarium.Switch(SW_CHORUS), on_ph = terrarium.Switch(SW_PHASER);
   const bool on_tr = terrarium.Switch(SW_TREM),   on_fi = terrarium.Switch(SW_FILTER);
   const float mix_target = terrarium.Knob(KNOB_6);
+  // FS2: tap toggles STEP, hold ramps the rate (only once it is clearly a hold)
+  const bool fs2 = terrarium.FootswitchPressed(FOOTSWITCH_2);
+  if (fs2) fs2_held_ms += block_ms;
+  else {
+    if (fs2_held_ms > 0.0f && fs2_held_ms < TAP_MAX_MS) step_mode = !step_mode;
+    fs2_held_ms = 0.0f;
+  }
+  const bool ramp_on = fs2 && fs2_held_ms >= TAP_MAX_MS;
 
   for (size_t i = 0; i < size; i++) {
     if (tick_pos >= ZETA_TICK) {                     // engine update
@@ -525,12 +595,14 @@ void AudioCallback(float** in, float** out, size_t size) {
       fonepole(order_s, OrderTarget(terrarium.Knob(KNOB_3)), param_coef);
       fonepole(decay_s, terrarium.Knob(KNOB_4), param_coef);
       fonepole(spread_s, SpreadTarget(terrarium.Knob(KNOB_5)), param_coef);
-      const float rate_hz = ramp.Process(rate_s, terrarium.FootswitchPressed(FOOTSWITCH_2));
+      const float rate_hz = ramp.Process(rate_s, ramp_on);
       engine.Tick(rate_hz, order_s, decay_s, spread_s);
+      zclock.Tick(engine.z[0], order_s, step_mode);
+      const float filter_z = engine.z[3] + zclock.blend * (zclock.filter_z - engine.z[3]);
       phaser_depth = phaser.CapDepth(depth_s, engine.slope_bound);
       trem.SetDepth(depth_s);
       boost.SetMod(engine.z[2], depth_s);           // in step with the tremolo readout
-      filter_lp.SetMod(engine.z[3], filter_lp.CapDepth(depth_s, engine.slope_bound));
+      filter_lp.SetMod(filter_z, filter_lp.CapDepth(depth_s, engine.slope_bound));
       terrarium.SetLed(LED_2, terrarium.EffectOn() && engine.z[0] > 0.0f);
     }
     const float frac = (float)tick_pos / (float)ZETA_TICK;
@@ -542,7 +614,8 @@ void AudioCallback(float** in, float** out, size_t size) {
     x = chorus.Process(x, engine.Read(0, frac), depth_s, engine.slope_bound, on_ch); // 2
     x = phaser.Process(x, engine.Read(1, frac), phaser_depth, on_ph);             // 3
     x = filter_lp.Process(x, on_fi);                                              // 4
-    x = trem.Process(x, engine.Read(2, frac), on_tr);                             // 5
+    const float trem_z = engine.Read(2, frac);
+    x = trem.Process(x, trem_z + zclock.blend * (zclock.Gate() - trem_z), on_tr);  // 5
     x = post.Process(x);                                                          // 6
     x = drywet.Process(dry, x, mix_target);                                       // 7
     out[0][i] = terrarium.Output(dry, x);                                         // bypass
@@ -568,6 +641,8 @@ void setup() {
   decay_s = terrarium.Knob(KNOB_4);
   spread_s = SpreadTarget(terrarium.Knob(KNOB_5));
   ramp.Init(tick_rate);
+  zclock.Init(tick_rate);
+  block_ms = 1000.0f * (float)DAISY.AudioBlockSize() / sample_rate;
   pre.Init();
   boost.Init();
   chorus.Init();
