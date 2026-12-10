@@ -15,7 +15,7 @@
 //   A2 KNOB_2  Depth      how far every process is pushed
 //   A3 KNOB_3  Order      how many zeta oscillators contribute (1..8, fades in)
 //   A4 KNOB_4  Decay      how quickly higher zeros fade out (weight exponent 0..3)
-//   A5 KNOB_5  Drive      zeta boost drive into the processes (clean..driven)
+//   A5 KNOB_5  Drive      zeta boost drive before AND after the processes
 //   A6 KNOB_6  Mix        dry/wet
 //   D7  SWITCH_4  Chorus on/off       D8  SWITCH_3  Phaser on/off
 //   D9  SWITCH_2  Tremolo on/off      D10 SWITCH_1  Resonant filter on/off
@@ -25,12 +25,14 @@
 //
 // SIGNAL FLOW
 //   in -> [1 pre-conditioning] -> [1b zeta boost] -> [2 chorus] -> [3 phaser]
-//      -> [4 filter] -> [5 tremolo] -> [6 post-conditioning] -> [7 mix]
-//      -> bypass -> out
+//      -> [4 filter] -> [5 tremolo] -> [5b post zeta boost]
+//      -> [6 post-conditioning] -> [7 mix] -> bypass -> out
 //   One ZETA engine drives stages 1b-5, each from its own phase position.
 //   The boost's drive and level ride the tremolo's readout of the engine
 //   (scaled by A2): crests arrive hotter and denser, troughs softer, so the
 //   whole modulation reads deeper while the average level stays put.
+//   The post boost (same A5) drives the processed sound again, riding the
+//   filter's readout; DRIVE_MAKEUP_DB holds the level as A5 turns up.
 //   Phaser: each all-pass stage k sits at its own zero ratio g_k / g_1 around
 //   the sweep, so the notches fall at non-harmonic spacings.
 //   AUDIO layer: zeros 9-16 run as a second bank at audio rate, locked to
@@ -190,6 +192,13 @@ const float DRIVE_MIN_DB     = 0.0f;    // dB drive at A5 = 0 (clean). Safe 0..6
 const float DRIVE_MAX_DB     = 18.0f;   // dB drive at A5 = max. Safe 6..24
 const float BOOST_SWING_DB   = 6.0f;    // dB the drive swings with the engine at full A2. Safe 0..12
 const float BOOST_LEVEL_FOLLOW = 1.0f;  // 0 = only the grit moves, 1 = the volume swings with it. Safe 0..1
+
+// --- 5b Post zeta boost (A5 sets the drive too) --------------------------------
+const float POST_DRIVE_MIN_DB  = 0.0f;  // dB post drive at A5 = 0. Safe 0..6
+const float POST_DRIVE_MAX_DB  = 12.0f; // dB post drive at A5 = max. Safe 0..18
+const float POST_SWING_DB      = 4.0f;  // dB the post drive swings with the engine at full A2. Safe 0..12
+const float POST_LEVEL_FOLLOW  = 0.0f;  // 0 = only the grit moves, 1 = the volume swings too. Safe 0..1
+const float DRIVE_MAKEUP_DB    = 3.5f;  // dB added at A5 = max to hold level (set by test). Safe 0..8
 
 // --- 2 Chorus (fractional delay) ----------------------------------------------
 const float CHORUS_CENTER_MS = 10.0f;   // ms. Must exceed CHORUS_DEPTH_MS * Z_CEILING + 1. Safe 8..20
@@ -409,20 +418,22 @@ struct PreCondition {
 };
 
 // 1b Zeta boost: drive into a smooth saturator, gain-matched back down.
-//   drive_dB = A5 drive + BOOST_SWING_DB * depth * Z, set once per engine tick
+//   drive_dB = A5 drive + swing * depth * Z, set once per engine tick
+//   (used twice: 1b before the processes, 5b after them)
 //   and interpolated per sample. Small signals come out at unity (times the
 //   level-follow swing); peaks are rounded more as the engine crests.
 struct ZetaBoost {
   float g_prev = 1.0f, g = 1.0f, comp_prev = 1.0f, comp = 1.0f;
+  float swing_db = 0.0f, follow = 0.0f;
   bool primed = false;
-  void Init() {}
+  void Init(float swing, float level_follow) { swing_db = swing; follow = level_follow; }
   void SetMod(float z, float depth, float drive_db) {   // once per engine tick
     const float rest = DbToGain(drive_db);
-    const float gain = DbToGain(drive_db + BOOST_SWING_DB * depth * z);
+    const float gain = DbToGain(drive_db + swing_db * depth * z);
     g_prev = g;
     comp_prev = comp;
     g = gain;
-    comp = powf(gain / rest, BOOST_LEVEL_FOLLOW) / gain;   // undo the drive, keep part of the swing
+    comp = powf(gain / rest, follow) / gain;     // undo the drive, keep part of the swing
     if (!primed) { g_prev = g; comp_prev = comp; primed = true; }
   }
   static float Saturate(float x) {               // tanh-shaped, rational (no tanhf per sample)
@@ -554,8 +565,9 @@ struct ZTremolo {
 
 // 6 Post-conditioning: makeup gain + soft limiter
 struct PostCondition {
-  float makeup = 1.0f;
-  void Init() { makeup = DbToGain(MAKEUP_DB); }
+  float makeup = 1.0f, base_db = 0.0f;
+  void Init() { base_db = MAKEUP_DB; makeup = DbToGain(base_db); }
+  void SetDrive(float k) { makeup = DbToGain(base_db + DRIVE_MAKEUP_DB * k); }   // once per engine tick
   float Process(float x) {
     x *= makeup;
     const float a = fabsf(x);
@@ -577,6 +589,7 @@ ZetaEngine engine;
 AudioZeta audio_layer;
 PreCondition pre;
 ZetaBoost boost;
+ZetaBoost post_boost;
 ZChorus chorus;
 Phaser6 phaser;
 ResFilter filter_lp;
@@ -591,9 +604,11 @@ float RateTarget(float k)   { return RATE_MIN_HZ * powf(RATE_MAX_HZ / RATE_MIN_H
 float DepthTarget(float k)  { return powf(k, DEPTH_CURVE); }
 float OrderTarget(float k)  { return 1.0f + 7.0f * k; }
 float DriveTarget(float k)  { return DRIVE_MIN_DB + (DRIVE_MAX_DB - DRIVE_MIN_DB) * k; }
+float PostDriveTarget(float k) { return POST_DRIVE_MIN_DB + (POST_DRIVE_MAX_DB - POST_DRIVE_MIN_DB) * k; }
 
 // smoothed engine parameters (tick rate)
 float rate_s = 0.5f, depth_s = 0.5f, order_s = 1.0f, decay_s = 0.0f, drive_s = 0.0f;
+float drive_k = 0.0f;        // A5 0..1, smoothed
 float phaser_depth = 0.5f;   // depth_s after the phaser speed ceiling
 float filter_depth = 0.5f;   // depth_s after the filter speed ceiling
 float rate_coef = 0.01f, param_coef = 0.01f;
@@ -617,13 +632,16 @@ void AudioCallback(float** in, float** out, size_t size) {
       fonepole(depth_s, DepthTarget(terrarium.Knob(KNOB_2)), param_coef);
       fonepole(order_s, OrderTarget(terrarium.Knob(KNOB_3)), param_coef);
       fonepole(decay_s, terrarium.Knob(KNOB_4), param_coef);
-      fonepole(drive_s, DriveTarget(terrarium.Knob(KNOB_5)), param_coef);
+      fonepole(drive_k, terrarium.Knob(KNOB_5), param_coef);
+      drive_s = DriveTarget(drive_k);
       engine.Tick(rate_s, order_s, decay_s, SPREAD);
       audio_layer.Tick(rate_s, order_s, decay_s);
       phaser_depth = phaser.CapDepth(depth_s, engine.slope_bound);
       filter_depth = filter_lp.CapDepth(depth_s, engine.slope_bound);
       trem.SetDepth(depth_s);
       boost.SetMod(engine.z[2], depth_s, drive_s);  // in step with the tremolo readout
+      post_boost.SetMod(engine.z[3], depth_s, PostDriveTarget(drive_k));   // rides the filter readout
+      post.SetDrive(drive_k);
       terrarium.SetLed(LED_2, terrarium.EffectOn() && engine.z[0] > 0.0f);
     }
     const float frac = (float)tick_pos / (float)ZETA_TICK;
@@ -641,6 +659,7 @@ void AudioCallback(float** in, float** out, size_t size) {
     x = filter_lp.Process(x, FILTER_OCTAVES * filter_depth * engine.Read(3, frac)
                              + layer * AUDIO_FILTER_OCT * za[3], on_fi);          // 4
     x = trem.Process(x, engine.Read(2, frac), layer * AUDIO_TREM_DEPTH, za[2], on_tr); // 5
+    x = post_boost.Process(x, frac);                                              // 5b
     x = post.Process(x);                                                          // 6
     x = drywet.Process(dry, x, mix_target);                                       // 7
     out[0][i] = terrarium.Output(dry, x);                                         // bypass
@@ -664,10 +683,12 @@ void setup() {
   depth_s = DepthTarget(terrarium.Knob(KNOB_2));
   order_s = OrderTarget(terrarium.Knob(KNOB_3));
   decay_s = terrarium.Knob(KNOB_4);
-  drive_s = DriveTarget(terrarium.Knob(KNOB_5));
+  drive_k = terrarium.Knob(KNOB_5);
+  drive_s = DriveTarget(drive_k);
   audio_layer.Init();
   pre.Init();
-  boost.Init();
+  boost.Init(BOOST_SWING_DB, BOOST_LEVEL_FOLLOW);
+  post_boost.Init(POST_SWING_DB, POST_LEVEL_FOLLOW);
   chorus.Init();
   phaser.Init();
   filter_lp.Init();
